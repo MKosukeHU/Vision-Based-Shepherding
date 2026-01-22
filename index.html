@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Stable AI Shepherding</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #222; font-family: sans-serif; }
+        #info {
+            position: absolute; top: 10px; left: 10px; color: white;
+            background: rgba(0,0,0,0.8); padding: 12px; z-index: 100; font-size: 13px;
+            border-radius: 5px; pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="info">
+        <b>安定版：AI牧羊犬シミュレーター</b><br>
+        上段：視覚ベースの牧羊犬モデル 1人称視点 (前方視界 75度)<br>
+        下段：全体俯瞰 (羊の群れを自動追従)<br>
+        ※赤い箱（プレイヤー）はWASDで操作可能です
+    </div>
+
+    <script type="importmap">
+        { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { PointerLockControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/PointerLockControls.js';
+
+        // --- パラメータ (parameter.h準拠) ---
+        const NS = 50, B = 2.0, GOAL = { x: 5, z: 5 };
+        const D_DG = (Math.sqrt(NS) * 2.0 * B) / 1.0; 
+        const V_DOG_MAX = 6.0, GAMMA = 1.0 / V_DOG_MAX, DT = 0.1;
+        const DPSI = Math.PI / 90.0, NPSI = 180;
+
+        // --- シーン設定 ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x444444); // 判別しやすいようにグレー背景
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.autoClear = false;
+        document.body.appendChild(renderer.domElement);
+
+        // カメラ
+        const camAI = new THREE.PerspectiveCamera(75, window.innerWidth/(window.innerHeight/2), 0.1, 2000);
+        const camMap = new THREE.PerspectiveCamera(60, window.innerWidth/(window.innerHeight/2), 0.1, 5000);
+        const camControl = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
+        camControl.position.set(130, 2, 130);
+
+        const controls = new PointerLockControls(camControl, document.body);
+        document.addEventListener('click', () => controls.lock());
+
+        // 照明
+        scene.add(new THREE.AmbientLight(0xffffff, 1.0));
+        const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+        sun.position.set(100, 200, 100);
+        scene.add(sun);
+
+        // 地面とグリッド
+        const grid = new THREE.GridHelper(2000, 100, 0x666666, 0x222222);
+        grid.position.set(100, 0, 100);
+        scene.add(grid);
+
+        // 目的地（黄色）
+        const goalPillar = new THREE.Mesh(new THREE.CylinderGeometry(8, 8, 500, 16), new THREE.MeshBasicMaterial({ color: 0xffff00 }));
+        goalPillar.position.set(GOAL.x, 250, GOAL.z);
+        scene.add(goalPillar);
+
+        // 羊の生成
+        const sheepGroup = [];
+        const sheepData = { x: [], z: [], vx: [], vz: [] };
+        for (let i = 0; i < NS; i++) {
+            const m = new THREE.Mesh(new THREE.SphereGeometry(B), new THREE.MeshStandardMaterial({ color: 0xeeeeee }));
+            const x = 160 + Math.random() * 40, z = 160 + Math.random() * 40;
+            m.position.set(x, B, z);
+            scene.add(m);
+            sheepGroup.push(m);
+            sheepData.x[i] = x; sheepData.z[i] = z;
+            sheepData.vx[i] = 0; sheepData.vz[i] = 0;
+        }
+
+        // ドッグ
+        const pMarker = new THREE.Mesh(new THREE.BoxGeometry(4,4,4), new THREE.MeshBasicMaterial({color: 0xff0000}));
+        scene.add(pMarker);
+        const aMarker = new THREE.Mesh(new THREE.BoxGeometry(4,4,4), new THREE.MeshBasicMaterial({color: 0x00aaff}));
+        scene.add(aMarker);
+        const aiDog = { x: 140, z: 140, vx: 0, vz: 0 };
+
+        function update() {
+            const px = camControl.position.x, pz = camControl.position.z;
+            pMarker.position.set(px, 2, pz);
+
+            // AIロジック
+            const dx_g = GOAL.x - aiDog.x, dz_g = GOAL.z - aiDog.z;
+            const theta_base = Math.atan2(dz_g, dx_g);
+            let vf_sheep = new Uint8Array(NPSI).fill(0);
+
+            for (let i = 0; i < NS; i++) {
+                let dx = sheepData.x[i] - aiDog.x, dz = sheepData.z[i] - aiDog.z;
+                let t_rel = Math.atan2(dz, dx) - theta_base;
+                while (t_rel > Math.PI) t_rel -= 2*Math.PI;
+                while (t_rel < -Math.PI) t_rel += 2*Math.PI;
+                let t_B = Math.asin(Math.min(1.0, B / (Math.sqrt(dx*dx + dz*dz) + 1e-9)));
+                let center = Math.round((t_rel + Math.PI) / DPSI);
+                let width = Math.round(t_B / DPSI);
+                for (let k = center - width; k <= center + width; k++) vf_sheep[(k % NPSI + NPSI) % NPSI] = 1;
+            }
+
+            let min_t = Infinity, max_t = -Infinity, found = false;
+            for (let k = 0; k < NPSI; k++) {
+                if (vf_sheep[k]) {
+                    let t = (k * DPSI) - Math.PI;
+                    min_t = Math.min(min_t, t); max_t = Math.max(max_t, t);
+                    found = true;
+                }
+            }
+
+            let F = { x: dx_g/Math.sqrt(dx_g**2+dz_g**2+1e-6), z: dz_g/Math.sqrt(dx_g**2+dz_g**2+1e-6) };
+            if (found) {
+                let angle = (max_t + min_t > 0) ? max_t : min_t;
+                let rx = F.x * Math.cos(angle) - F.z * Math.sin(angle);
+                let rz = F.x * Math.sin(angle) + F.z * Math.cos(angle);
+                F.x = rx; F.z = rz;
+            }
+
+            aiDog.vx += DT * (F.x - (aiDog.vx * GAMMA));
+            aiDog.vz += DT * (F.z - (aiDog.vz * GAMMA));
+            aiDog.x += aiDog.vx * DT; aiDog.z += aiDog.vz * DT;
+            aMarker.position.set(aiDog.x, 2, aiDog.z);
+
+            // 羊の力学
+            let avgX = 0, avgZ = 0;
+            for (let i = 0; i < NS; i++) {
+                const dogs = [{x: px, z: pz}, {x: aiDog.x, z: aiDog.z}];
+                let isNear = false;
+                dogs.forEach(d => { if(Math.sqrt((d.x-sheepData.x[i])**2+(d.z-sheepData.z[i])**2) < D_DG) isNear = true; });
+
+                let f_rep={x:0,z:0}, f_coh={x:0,z:0}, f_esc={x:0,z:0};
+                for(let j=0; j<NS; j++) {
+                    if(i===j) continue;
+                    let dx=sheepData.x[j]-sheepData.x[i], dz=sheepData.z[j]-sheepData.z[i], d=Math.sqrt(dx*dx+dz*dz)+1e-9;
+                    if(d < 4) { f_rep.x -= dx/d; f_rep.z -= dz/d; }
+                    if(d < 30) { f_coh.x += dx/NS; f_coh.z += dz/NS; }
+                }
+                dogs.forEach(d => {
+                    let dx=d.x-sheepData.x[i], dz=d.z-sheepData.z[i], dist=Math.sqrt(dx*dx+dz*dz)+1e-9;
+                    if(dist < D_DG) { f_esc.x -= dx/dist; f_esc.z -= dz/dist; }
+                });
+
+                sheepData.vx[i] += (f_rep.x*2.0 + f_coh.x*1.0 + f_esc.x*3.0) * DT;
+                sheepData.vz[i] += (f_rep.z*2.0 + f_coh.z*1.0 + f_esc.z*3.0) * DT;
+                let s = Math.sqrt(sheepData.vx[i]**2+sheepData.vz[i]**2);
+                let v_lim = isNear ? 3.0 : 0.5;
+                if(s > v_lim) { sheepData.vx[i]*=v_lim/s; sheepData.vz[i]*=v_lim/s; }
+                
+                sheepData.x[i] += sheepData.vx[i] * DT; sheepData.z[i] += sheepData.vz[i] * DT;
+                sheepGroup[i].position.set(sheepData.x[i], B, sheepData.z[i]);
+                avgX += sheepData.x[i]; avgZ += sheepData.z[i];
+            }
+            return { x: avgX/NS, z: avgZ/NS };
+        }
+
+        const keys = { w:false, a:false, s:false, d:false };
+        document.addEventListener('keydown', e => keys[e.key.toLowerCase()] = true);
+        document.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if (controls.isLocked) {
+                const s = 1.0;
+                if(keys.w) controls.moveForward(s); if(keys.s) controls.moveForward(-s);
+                if(keys.a) controls.moveRight(-s); if(keys.d) controls.moveRight(s);
+            }
+            const center = update();
+
+            const w = window.innerWidth, h = window.innerHeight;
+            renderer.setScissorTest(true);
+
+            // 上段：AIカメラ（前方を向く）
+            camAI.position.set(aiDog.x, 5, aiDog.z);
+            camAI.lookAt(aiDog.x + aiDog.vx*10, 5, aiDog.z + aiDog.vz*10);
+            renderer.setViewport(0, h/2, w, h/2); renderer.setScissor(0, h/2, w, h/2);
+            renderer.render(scene, camAI);
+
+            // 下段：俯瞰（群れの中心を追従）
+            camMap.position.set(center.x + 100, 300, center.z + 100);
+            camMap.lookAt(center.x, 0, center.z);
+            renderer.setViewport(0, 0, w, h/2); renderer.setScissor(0, 0, w, h/2);
+            renderer.render(scene, camMap);
+        }
+        animate();
+    </script>
+</body>
+</html>
